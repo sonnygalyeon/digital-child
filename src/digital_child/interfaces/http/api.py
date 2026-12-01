@@ -1,13 +1,14 @@
 from __future__ import annotations
 
 import os
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Awaitable, Callable
 from contextlib import asynccontextmanager
 from pathlib import Path
 from typing import Literal, cast
 
 from fastapi import Depends, FastAPI, HTTPException, Request
 from pydantic import BaseModel, Field
+from starlette.responses import JSONResponse, Response
 
 from digital_child import __version__
 from digital_child.application.agent import DigitalChildAgent
@@ -40,8 +41,12 @@ from digital_child.domain.models import (
     ResourceBudget,
     SourceRecord,
 )
+from digital_child.infrastructure.config import load_dotenv
+from digital_child.interfaces.http.access import tokens_match, validate_server_access
 from digital_child.learning.experiments import Demonstration, ExperimentKind, ExperimentTrial
 from digital_child.memory.autobiography import BiographyChapter
+from digital_child.memory.development_timeline import PRIVATE_RECORDS
+from digital_child.planning.achievement import GoalContract, GoalCriterion, GoalEvaluation
 from digital_child.planning.action_plans import ActionPlan, PlanKind, PlanStep
 from digital_child.planning.projects import PersonalProject, ProjectSummary
 from digital_child.psychology.developmental_age import psychological_age_equivalent
@@ -75,6 +80,16 @@ class ProjectRequest(BaseModel):
     goal_id: str | None = None
 
 
+class GoalContractRequest(BaseModel):
+    person_id: str = Field(default="api-user", min_length=1, max_length=200)
+    criteria: list[GoalCriterion] = Field(min_length=1, max_length=8)
+
+
+class GoalConfirmationRequest(BaseModel):
+    note: str = Field(min_length=1, max_length=2000)
+    passed: bool = True
+
+
 class ProjectChangeRequest(BaseModel):
     action: Literal["start", "pause", "resume", "retry", "cancel", "auto", "extend", "revise"]
     text: str = Field(default="", max_length=500)
@@ -102,13 +117,20 @@ class StateResponse(BaseModel):
     psychological_age_equivalent: float
 
 
-def create_app(database_path: str | Path | None = None) -> FastAPI:
+def create_app(
+    database_path: str | Path | None = None, *, cognitive_loop: bool = True
+) -> FastAPI:
     @asynccontextmanager
     async def lifespan(app: FastAPI) -> AsyncIterator[None]:
+        load_dotenv()
+        validate_server_access("127.0.0.1")
         app.state.agent = create_agent(database_path)
-        app.state.agent.start_cognitive_loop()
-        yield
-        app.state.agent.close()
+        try:
+            if cognitive_loop:
+                app.state.agent.start_cognitive_loop()
+            yield
+        finally:
+            app.state.agent.close()
 
     application = FastAPI(
         title="Digital Child API",
@@ -120,13 +142,28 @@ def create_app(database_path: str | Path | None = None) -> FastAPI:
         lifespan=lifespan,
     )
 
+    @application.middleware("http")
+    async def authenticate(
+        request: Request, call_next: Callable[[Request], Awaitable[Response]]
+    ) -> Response:
+        expected = os.environ.get("DIGITAL_CHILD_API_TOKEN", "").strip()
+        if expected and request.url.path != "/health":
+            scheme, _, credential = request.headers.get("Authorization", "").partition(" ")
+            if scheme.lower() != "bearer" or not tokens_match(credential, expected):
+                return JSONResponse(
+                    status_code=401,
+                    content={"detail": "API bearer token is required."},
+                    headers={"WWW-Authenticate": "Bearer"},
+                )
+        return await call_next(request)
+
     def get_agent(request: Request) -> DigitalChildAgent:
         return cast(DigitalChildAgent, request.app.state.agent)
 
     def is_operator(request: Request) -> bool:
         expected = os.environ.get("DIGITAL_CHILD_OPERATOR_TOKEN", "").strip()
         provided = request.headers.get("X-Operator-Token", "")
-        return bool(expected) and provided == expected
+        return tokens_match(provided, expected)
 
     def require_operator(request: Request) -> None:
         if not is_operator(request):
@@ -436,14 +473,14 @@ def create_app(database_path: str | Path | None = None) -> FastAPI:
         events = get_agent(request).timeline.history(person_id, limit)
         return [
             event for event in events
-            if "personal_project" not in event.related_records or is_operator(request)
+            if not PRIVATE_RECORDS.intersection(event.related_records) or is_operator(request)
         ]
 
     @application.get("/v1/timeline/{event_id}")
     def timeline_detail(event_id: str, request: Request) -> object:
         try:
             event, episodes = get_agent(request).timeline.detail(event_id)
-            if "personal_project" in event.related_records:
+            if PRIVATE_RECORDS.intersection(event.related_records):
                 require_operator(request)
             return {
                 "event": event,
@@ -472,6 +509,75 @@ def create_app(database_path: str | Path | None = None) -> FastAPI:
             max(1, min(limit, 500)),
             active_only=active_only,
         )
+
+    @application.get(
+        "/v1/goals/{goal_id}/criteria", dependencies=[Depends(require_operator)]
+    )
+    def goal_criteria(goal_id: str, request: Request) -> dict[str, object]:
+        agent = get_agent(request)
+        contract = agent.achievement_service.contract(goal_id)
+        evaluation = agent.achievements.last_evaluation(
+            goal_id, contract=contract
+        ) if contract else None
+        return {
+            "contract": None if contract is None else contract.model_dump(mode="json"),
+            "evaluation": None if evaluation is None else evaluation.model_dump(mode="json"),
+        }
+
+    @application.post(
+        "/v1/goals/{goal_id}/criteria", response_model=GoalContract,
+        dependencies=[Depends(require_operator)],
+    )
+    def configure_criteria(
+        goal_id: str, payload: GoalContractRequest, request: Request,
+    ) -> GoalContract:
+        try:
+            return get_agent(request).achievement_service.configure(
+                goal_id, payload.criteria, payload.person_id
+            )
+        except ValueError as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
+
+    @application.post(
+        "/v1/goals/{goal_id}/evaluate", response_model=GoalEvaluation,
+        dependencies=[Depends(require_operator)],
+    )
+    def evaluate_goal(goal_id: str, request: Request) -> GoalEvaluation:
+        try:
+            return get_agent(request).achievement_service.evaluate(goal_id)
+        except ValueError as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
+
+    @application.post(
+        "/v1/goals/{goal_id}/criteria/{criterion_id}/confirmation",
+        response_model=GoalEvaluation, dependencies=[Depends(require_operator)],
+    )
+    def confirm_criterion(
+        goal_id: str, criterion_id: str, payload: GoalConfirmationRequest, request: Request,
+    ) -> GoalEvaluation:
+        try:
+            return get_agent(request).achievement_service.confirm(
+                goal_id, criterion_id, payload.note, payload.passed
+            )
+        except ValueError as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
+
+    @application.get("/v1/world-model", dependencies=[Depends(require_operator)])
+    def world_model(request: Request) -> list[dict[str, object]]:
+        with get_agent(request)._interaction_lock:
+            return get_agent(request).plans.world_model.diagnostics()
+
+    @application.get("/v1/procedures", dependencies=[Depends(require_operator)])
+    def procedures(request: Request) -> object:
+        return get_agent(request).plans.procedures.history()
+
+    @application.post("/v1/procedures/import", dependencies=[Depends(require_operator)])
+    def learn_procedures(request: Request) -> object:
+        agent = get_agent(request)
+        with agent._interaction_lock:
+            for plan in agent.plans.history(50):
+                agent.plans.procedures.acquire(plan)
+            return agent.plans.procedures.history()
 
     @application.get("/v1/needs", response_model=list[NeedState])
     def needs(request: Request) -> list[NeedState]:

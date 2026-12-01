@@ -8,6 +8,8 @@ from pydantic import Field
 from digital_child.domain.models import Episode, ResearchReport, StrictModel
 from digital_child.infrastructure.repository import SQLiteRepository
 
+PRIVATE_RECORDS = frozenset({"personal_project", "goal_contract_revision", "goal_assessment"})
+
 
 class StateChange(StrictModel):
     before: float | str | None = None

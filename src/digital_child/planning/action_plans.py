@@ -9,12 +9,14 @@ from pydantic import Field
 
 from digital_child.domain.models import StrictModel
 from digital_child.infrastructure.repository import SQLiteRepository
+from digital_child.learning.procedures import ProcedureMemory
+from digital_child.learning.world_model import ActionForecast, WorldModel
 
 if TYPE_CHECKING:
     from digital_child.learning.experiments import ExperimentTrial
 
-PlanKind = Literal["route", "switchback"]
-Action = Literal["left", "right"]
+PlanKind = Literal["route", "switchback", "uncertain"]
+Action = Literal["left", "right", "observe"]
 
 
 class ActionAttribution(StrictModel):
@@ -87,6 +89,10 @@ class PlanStep(StrictModel):
     corrected_prediction: bool = False
     attribution: ActionAttribution
     episode_id: str | None = None
+    forecast: ActionForecast | None = None
+    observation_hint: int | None = None
+    procedure_id: str | None = None
+    procedure_transferred: bool = False
 
 
 class ActionPlan(StrictModel):
@@ -105,6 +111,9 @@ class ActionPlan(StrictModel):
     expected_completion: float = Field(default=0.5, ge=0, le=1)
     autonomous: bool = False
     stop_reason: str = ""
+    sensor_hint: int = 0
+    procedure_id: str | None = None
+    procedure_remaining: int = Field(default=0, ge=0, le=4)
 
 
 class PlanEnvironment:
@@ -112,6 +121,8 @@ class PlanEnvironment:
 
     def __init__(self, repository: SQLiteRepository, subject_id: str) -> None:
         self.repository, self.subject_id = repository, subject_id
+        self.world_model = WorldModel(repository, subject_id)
+        self.procedures = ProcedureMemory(repository, subject_id)
 
     def get(self, plan_id: str) -> ActionPlan:
         saved = self.repository.load_feature("action_plan", plan_id, self.subject_id)
@@ -148,8 +159,8 @@ class PlanEnvironment:
     ) -> ActionPlan:
         if self.active() is not None:
             raise ValueError("Сначала завершите или отмените текущий план")
-        if kind not in {"route", "switchback"}:
-            raise ValueError("Доступны route и switchback")
+        if kind not in {"route", "switchback", "uncertain"}:
+            raise ValueError("Доступны route, switchback и uncertain")
         saved = self.repository.load_feature("plan_model", kind, self.subject_id) or {}
         sign = int(str(saved.get("sign", 1)))
         if sign not in {-1, 1}:
@@ -167,31 +178,95 @@ class PlanEnvironment:
         self.save(plan)
         return plan
 
-    def _transition(self, plan: ActionPlan, action: Action) -> int:
+    def _hidden_sign(self, plan: ActionPlan) -> int:
         seed = hashlib.blake2b(self.subject_id.encode(), digest_size=1).digest()[0]
         actual_sign = 1 if seed % 2 else -1
         if plan.kind == "switchback" and len(plan.steps) >= 2:
             actual_sign *= -1
-        return plan.position + (1 if action == "right" else -1) * actual_sign
+        moves = sum(s.action != "observe" for s in plan.steps)
+        if plan.kind == "uncertain" and (moves // 4) % 2:
+            actual_sign *= -1
+        return actual_sign
+
+    def _noise(self, plan: ActionPlan) -> bytes:
+        moves = sum(s.action != "observe" for s in plan.steps)
+        return hashlib.sha256(f"{self.subject_id}:{plan.id}:{moves}".encode()).digest()
+
+    def _transition(self, plan: ActionPlan, action: Action) -> int:
+        if action == "observe":
+            return plan.position
+        sign = self._hidden_sign(plan)
+        if plan.kind == "uncertain":
+            noise = self._noise(plan)[0] % 10
+            if noise == 0:
+                return plan.position
+            if noise < 3:
+                sign *= -1
+        return plan.position + (1 if action == "right" else -1) * sign
 
     def prepare_step(
         self, plan: ActionPlan, now: datetime, expected_success: float
     ) -> tuple[ActionPlan, PlanStep]:
-        if plan.status != "active":
-            raise ValueError("План уже завершён или остановлен")
-        if len(plan.steps) >= plan.max_steps:
-            raise ValueError("Лимит действий плана исчерпан")
+        if plan.status != "active" or len(plan.steps) >= plan.max_steps:
+            raise ValueError("План остановлен или лимит действий исчерпан")
         target = plan.waypoints[plan.waypoint_index]
-        actions = plan.queued_actions or self._actions(
-            plan.position, target, plan.model_sign, plan.max_steps - len(plan.steps)
+        hint = plan.sensor_hint if plan.kind == "uncertain" else 0
+        base_belief = self.world_model.belief(plan.kind)
+        belief = base_belief.with_hint(hint)
+        left = belief.forecast(plan.position, target, "left")
+        right = belief.forecast(plan.position, target, "right")
+        probabilities = base_belief.probabilities
+        fallback: Action = "right" if (target - plan.position) * plan.model_sign > 0 else "left"
+        chosen = max((left, right), key=lambda f: f.expected_progress)
+        if plan.kind != "uncertain" and max(probabilities.values()) < 0.65:
+            chosen = right if fallback == "right" else left
+        skill = self.procedures.suggest(
+            probabilities,
+            abs(target - plan.position),
+            allow_single=plan.procedure_remaining > 0,
+            preferred_id=plan.procedure_id,
         )
-        if not actions:
-            raise ValueError("План не содержит следующего действия")
-        action = actions[0]
-        action_sign = 1 if action == "right" else -1
-        predicted = plan.position + action_sign * plan.model_sign
-        # The private transition is evaluated only after the plan's choice/prediction.
+        action: Action = chosen.action
+        remaining = 0
+        if skill is not None:
+            action = "right" if (target - plan.position) * skill.control_sign > 0 else "left"
+            chosen = right if action == "right" else left
+            length = (
+                plan.procedure_remaining
+                if plan.procedure_id == skill.id and plan.procedure_remaining
+                else len(skill.policy)
+            )
+            remaining = (
+                min(length, abs(target - plan.position), plan.max_steps - len(plan.steps)) - 1
+            )
+        look_indices = [i for i, s in enumerate(plan.steps) if s.action == "observe"]
+        if (
+            plan.kind == "uncertain"
+            and chosen.uncertainty >= 0.88
+            and base_belief.hint_can_change_direction()
+            and len(look_indices) < 2
+            and plan.max_steps - len(plan.steps) > 2
+            and (not look_indices or len(plan.steps) - look_indices[-1] >= 3)
+        ):
+            action = "observe"
+            chosen = belief.forecast(plan.position, target, action)
+            skill, remaining = None, 0
+        # All policy choices and distributions above precede private world access.
+        predicted = max(
+            chosen.outcomes,
+            key=lambda o: (
+                o.probability,
+                o.position
+                == plan.position
+                + (
+                    (1 if action == "right" else -1) * plan.model_sign if action != "observe" else 0
+                ),
+            ),
+        ).position
         actual = self._transition(plan, action)
+        observation = None
+        if action == "observe":
+            observation = self._hidden_sign(plan) * (-1 if self._noise(plan)[1] % 5 == 0 else 1)
         alternative: Action = "left" if action == "right" else "right"
         step_id = str(uuid4())
         attribution = ActionAttribution(
@@ -201,14 +276,28 @@ class PlanEnvironment:
             after=actual,
             target=target,
             control_after=plan.position,
-            alternative_after=self._transition(plan, alternative),
+            alternative_after=plan.position
+            if action == "observe"
+            else self._transition(plan, alternative),
+            confidence=0 if action == "observe" else 1,
         )
-        learned = (actual - plan.position) * action_sign
+        if action == "observe":
+            attribution.explanation = (
+                "Наблюдение датчика без движения; причинный эффект не оценивается."
+            )
+        learned = plan.model_sign
+        if action != "observe" and actual != plan.position:
+            learned = (actual - plan.position) * (1 if action == "right" else -1)
         updated = plan.model_copy(deep=True)
         updated.position, updated.model_sign, updated.updated_at = actual, learned, now
-        reason = "prediction_mismatch" if actual != predicted else ""
+        updated.sensor_hint = observation or 0
+        reason = (
+            "additional_observation"
+            if action == "observe"
+            else ("prediction_mismatch" if actual != predicted else "")
+        )
         if actual == target:
-            if updated.waypoint_index == len(updated.waypoints) - 1:
+            if updated.waypoint_index == len(plan.waypoints) - 1:
                 updated.status, updated.stop_reason = (
                     "completed",
                     "Все контрольные точки достигнуты",
@@ -233,25 +322,36 @@ class PlanEnvironment:
             learned_sign_after=learned,
             expected_success=expected_success,
             replan_reason=reason,
+            attribution=attribution,
+            forecast=chosen,
+            observation_hint=observation,
+            procedure_id=None if skill is None else skill.id,
+            procedure_transferred=skill is not None and plan.kind not in skill.source_kinds,
             recovered_after_failure=bool(
                 plan.steps and plan.steps[-1].attribution.effect < 0 and attribution.effect > 0
             ),
             corrected_prediction=bool(
-                plan.steps and plan.steps[-1].prediction_error > 0 and actual == predicted
+                plan.steps
+                and plan.steps[-1].prediction_error > 0
+                and actual == predicted
+                and action != "observe"
             ),
-            attribution=attribution,
         )
         updated.steps.append(step)
-        updated.queued_actions = actions[1:]
-        if updated.status != "active":
-            updated.queued_actions = []
-        elif reason or not updated.queued_actions:
-            updated.queued_actions = self._actions(
+        updated.procedure_id = skill.id if skill and remaining > 0 else None
+        updated.procedure_remaining = remaining if updated.procedure_id else 0
+        if actual != predicted or reason == "waypoint_reached" or updated.status != "active":
+            updated.procedure_id, updated.procedure_remaining = None, 0
+        updated.queued_actions = (
+            []
+            if updated.status != "active"
+            else self._actions(
                 actual,
                 updated.waypoints[updated.waypoint_index],
                 learned,
                 plan.max_steps - len(updated.steps),
             )
+        )
         return updated, step
 
     def save(self, plan: ActionPlan, step: PlanStep | None = None) -> None:
@@ -266,6 +366,12 @@ class PlanEnvironment:
                 {"id": plan.id if plan.status == "active" else None},
             )
             if step is not None:
+                if step.forecast is not None:
+                    self.world_model.observe(
+                        plan.kind, step.id, step.before, step.actual_after, step.forecast
+                    )
+                self.procedures.record_use(step, plan.updated_at)
+                self.procedures.acquire(plan)
                 self.repository.save_feature(
                     "plan_step", step.id, self.subject_id, step.model_dump(mode="json")
                 )

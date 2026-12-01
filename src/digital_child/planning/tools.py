@@ -32,7 +32,7 @@ class ProjectTools:
     def digest(content: str) -> str:
         return hashlib.sha256(content.encode("utf-8")).hexdigest()
 
-    def _path(self, project_id: str, step_id: str) -> Path:
+    def _path(self, project_id: str, step_id: str, *, create: bool = False) -> Path:
         for value in (project_id, step_id):
             if re.fullmatch(r"[0-9a-f-]{36}", value) is None:
                 raise ValueError("Некорректный идентификатор файла проекта")
@@ -40,7 +40,8 @@ class ProjectTools:
         for component in (*reversed(self.root.parents), self.root):
             if component.is_symlink() or component.is_junction():
                 raise ValueError("Рабочий каталог не должен содержать ссылки")
-        self.root.mkdir(parents=True, exist_ok=True)
+        if create:
+            self.root.mkdir(parents=True, exist_ok=True)
         path = self.root / f"{project_id}-{step_id}.md"
         if path.is_symlink() or path.is_junction():
             raise ValueError("Файл проекта не должен быть ссылкой")
@@ -63,7 +64,7 @@ class ProjectTools:
     def write(self, project_id: str, step_id: str, content: str) -> ToolResult:
         if len(content.encode("utf-8")) > 64_000:
             raise ValueError("Заметка превышает 64 КБ")
-        path = self._path(project_id, step_id)
+        path = self._path(project_id, step_id, create=True)
         expected = self.digest(content)
         # A crash can leave a partial file. Never overwrite it silently.
         try:
@@ -83,17 +84,27 @@ class ProjectTools:
         )
 
     @staticmethod
-    def _read(path: Path) -> str:
+    def _payload(path: Path) -> bytes:
         with path.open("rb") as stream:
             payload = stream.read(64_001)
         if len(payload) > 64_000:
             raise ValueError("Файл превышает 64 КБ")
-        return payload.decode("utf-8")
+        return payload
+
+    @staticmethod
+    def _read(path: Path) -> str:
+        return ProjectTools._payload(path).decode("utf-8")
+
+    def verify(self, project_id: str, step_id: str, expected: str) -> None:
+        payload = self._payload(self._path(project_id, step_id))
+        if hashlib.sha256(payload).hexdigest() != expected:
+            raise ValueError("Содержимое файла изменилось: контрольная сумма не совпала")
 
     def read(self, project_id: str, step_id: str, expected: str) -> ToolResult:
         path = self._path(project_id, step_id)
-        content = self._read(path)
-        digest = self.digest(content)
+        payload = self._payload(path)
+        content = payload.decode("utf-8")
+        digest = hashlib.sha256(payload).hexdigest()
         if digest != expected:
             raise ValueError("Содержимое файла изменилось: контрольная сумма не совпала")
         return ToolResult(

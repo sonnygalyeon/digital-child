@@ -128,7 +128,12 @@ class CognitiveLoop:
             previous_goal_id=self.status.active_goal_id,
         )
         if arbitration.selected_goal is not None:
-            self.repository.save_goal(arbitration.selected_goal)
+            selected = arbitration.selected_goal
+            arbitration = arbitration.model_copy(update={
+                "selected_goal": self.repository.record_goal_selection(
+                    selected.id, selected.last_selected_sequence, selected.updated_at
+                )
+            })
         self.status = self.status.model_copy(
             update={
                 "last_tick_at": datetime.now(UTC),

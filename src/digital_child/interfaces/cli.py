@@ -6,8 +6,6 @@ import sys
 from pathlib import Path
 from typing import TYPE_CHECKING
 
-import uvicorn
-
 from digital_child.application.commands import ChatCommandRouter
 from digital_child.application.commands import (
     build_caregiver_observation as build_caregiver_observation,
@@ -166,8 +164,13 @@ def main() -> None:
     llm_parser.add_argument("--db", type=Path, default=Path("data/digital_child.db"))
 
     serve_parser = subparsers.add_parser("serve", help="Запустить HTTP API")
-    serve_parser.add_argument("--host", default="127.0.0.1")
+    serve_parser.add_argument("--host", default=None)
     serve_parser.add_argument("--port", default=8000, type=int)
+    serve_parser.add_argument("--db", type=Path, default=None)
+    serve_parser.add_argument(
+        "--remote", action="store_true", help="Слушать сеть; требуется DIGITAL_CHILD_API_TOKEN"
+    )
+    serve_parser.add_argument("--no-cognitive-loop", action="store_true")
 
     args = parser.parse_args()
     if args.command == "desktop":
@@ -228,8 +231,26 @@ def main() -> None:
             agent.close()
         return
     if args.command == "serve":
+        import uvicorn
+
+        from digital_child.infrastructure.config import load_dotenv
+        from digital_child.interfaces.http.access import validate_server_access
+        from digital_child.interfaces.http.api import create_app
+
+        load_dotenv()
+        host = args.host or ("0.0.0.0" if args.remote else "127.0.0.1")
+        try:
+            validate_server_access(host, remote=args.remote)
+        except ValueError as exc:
+            parser.error(str(exc))
+        if not 1 <= args.port <= 65535:
+            parser.error("Порт должен быть в диапазоне 1–65535")
         uvicorn.run(
-            "digital_child.interfaces.http.api:app", host=args.host, port=args.port, reload=False
+            create_app(args.db, cognitive_loop=not args.no_cognitive_loop),
+            host=host,
+            port=args.port,
+            reload=False,
+            workers=1,
         )
         return
     parser.error(f"Unknown command: {args.command}")

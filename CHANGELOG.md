@@ -1,5 +1,41 @@
 # Changelog
 
+## Unreleased — remote server and Raspberry Pi client
+
+- Add shared API bearer authentication, constant-time credential comparison and separate operator access.
+- Reject non-loopback CLI serving without a strong API token; add explicit remote, database and loop options.
+- Add a standalone Python 3.10+ terminal client with no third-party imports or local agent/database.
+- Preserve server-side conversation identity; provide history/state/goals commands and bounded responses.
+- Validate transport settings, reject redirects and avoid automatic POST retries after connection failures.
+- Add a client-only Linux installer and isolated headless server/systemd preparation with private credentials.
+- Document SSH, HTTPS, trusted LAN, Raspberry Pi OS Lite and Ubuntu Server deployment.
+- Static checks only; physical Pi, Linux services, LLM and runtime tests not executed.
+
+## Unreleased — efficient goal checks and procedural learning
+
+- Reuse a decision-local transition snapshot instead of rereading it per action.
+- Batch episode existence, source access and feature lookups without decoding episode bodies.
+- Group acquired sequences before writes; retain explicit provenance per source plan.
+- Prefer a valid active procedure and account for observed execution reliability.
+- Spend observation steps only when the weak sensor hypothesis can change direction selection.
+- Evaluate bound artifacts on completion; share proof within each evaluation and deduplicate
+  unchanged automatic assessments while retaining explicit manual checks.
+- Keep old-revision assessments out of the current criteria view; avoid directory creation on reads.
+- Merge background goal-selection metadata atomically without overwriting completion or criteria.
+- No new dependencies, LLM calls or runtime tests; performance changes not benchmarked.
+
+## Unreleased — goal criteria, probabilistic transitions and procedures
+
+- Add explicit goal contracts with artifact checks, manual confirmations and immutable revisions.
+- Evaluate bound plan/project outcomes; update active goals only after explicit criteria are met.
+- Persist smoothed transition distributions, uncertainty and forecast Brier scores.
+- Add an uncertain numerical environment with slips, hidden regime changes and noisy observation.
+- Acquire goal-relative navigation sequences from completed plans; require independent examples
+  and current transition support before reuse; record transfer and execution failures separately.
+- Expose criteria, world-model and procedure controls through CLI and operator API; extend Qt status.
+- Preserve legacy plan records through additive defaults; no new dependencies or LLM calls.
+- Static checks only; runtime behavior, test suite and live LLM not exercised.
+
 ## Unreleased — smaller desktop environment
 
 - Replace the full PySide6 meta-package with PySide6-Essentials in the desktop extra.

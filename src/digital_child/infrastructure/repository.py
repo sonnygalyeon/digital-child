@@ -3,7 +3,7 @@ from __future__ import annotations
 import json
 import sqlite3
 import threading
-from collections.abc import Iterator
+from collections.abc import Iterable, Iterator
 from contextlib import contextmanager
 from datetime import datetime
 from pathlib import Path
@@ -454,6 +454,39 @@ class SQLiteRepository:
             ).fetchone()
         return None if row is None else self._episode_from_row(row)
 
+    def existing_episode_ids(self, episode_ids: Iterable[str]) -> set[str]:
+        keys = list(dict.fromkeys(episode_ids))
+        found: set[str] = set()
+        with self._lock:
+            for offset in range(0, len(keys), 400):
+                batch = keys[offset:offset + 400]
+                placeholders = ",".join("?" for _ in batch)
+                rows = self.connection.execute(
+                    f"SELECT id FROM episodes WHERE id IN ({placeholders})", batch
+                ).fetchall()
+                found.update(row["id"] for row in rows)
+        return found
+
+    def accessible_episode_ids(
+        self, episode_ids: Iterable[str], subject_id: str, person_id: str,
+    ) -> set[str]:
+        keys = list(dict.fromkeys(episode_ids))
+        found: set[str] = set()
+        with self._lock:
+            for offset in range(0, len(keys), 400):
+                batch = keys[offset:offset + 400]
+                placeholders = ",".join("?" for _ in batch)
+                rows = self.connection.execute(
+                    f"""SELECT d.episode_id FROM association_documents d
+                    JOIN episodes e ON e.id = d.episode_id
+                    WHERE d.subject_id = ? AND d.episode_id IN ({placeholders})
+                    AND (d.person_id IS NULL OR d.person_id = ?)
+                    AND (e.action != 'conversation' OR d.person_id = ?)""",
+                    [subject_id, *batch, person_id, person_id],
+                ).fetchall()
+                found.update(row["episode_id"] for row in rows)
+        return found
+
     def recent_episodes(self, limit: int = 20, include_archived: bool = False) -> list[Episode]:
         if limit <= 0:
             return []
@@ -901,6 +934,20 @@ class SQLiteRepository:
             ).fetchone()
         return None if row is None else Goal.model_validate_json(row["goal_json"])
 
+    def record_goal_selection(
+        self, goal_id: str, sequence: int, selected_at: datetime,
+    ) -> Goal | None:
+        """Merge only selection metadata; never restore an obsolete goal snapshot."""
+        with self.transaction():
+            current = self.get_goal(goal_id)
+            if current is None or current.status.value != "active":
+                return None
+            current.selection_count += 1
+            current.last_selected_sequence = max(current.last_selected_sequence, sequence)
+            current.updated_at = max(current.updated_at, selected_at)
+            self.save_goal(current)
+            return current
+
     def list_goals(self, limit: int = 100, active_only: bool = True) -> list[Goal]:
         condition = "WHERE status = 'active'" if active_only else ""
         with self._lock:
@@ -1242,6 +1289,23 @@ class SQLiteRepository:
                 (kind, record_id, subject_id),
             ).fetchone()
         return None if row is None else dict(json.loads(row["payload_json"]))
+
+    def load_features(
+        self, kind: str, record_ids: Iterable[str], subject_id: str,
+    ) -> dict[str, dict[str, object]]:
+        keys = list(dict.fromkeys(record_ids))
+        found: dict[str, dict[str, object]] = {}
+        with self._lock:
+            for offset in range(0, len(keys), 400):
+                batch = keys[offset:offset + 400]
+                placeholders = ",".join("?" for _ in batch)
+                rows = self.connection.execute(
+                    f"SELECT id, payload_json FROM feature_records "
+                    f"WHERE kind = ? AND subject_id = ? AND id IN ({placeholders})",
+                    [kind, subject_id, *batch],
+                ).fetchall()
+                found.update((row["id"], dict(json.loads(row["payload_json"]))) for row in rows)
+        return found
 
     def list_features(self, kind: str, subject_id: str, limit: int = 20) -> list[dict[str, object]]:
         with self._lock:

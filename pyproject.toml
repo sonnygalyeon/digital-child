@@ -25,6 +25,7 @@ dev = [
 
 [project.scripts]
 digital-child = "digital_child.cli:main"
+digital-child-remote = "digital_child.interfaces.remote:main"
 
 [project.gui-scripts]
 digital-child-desktop = "digital_child.desktop_app:main"

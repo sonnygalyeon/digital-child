@@ -13,6 +13,7 @@ from digital_child.domain.models import (
     SourceKind,
 )
 from digital_child.learning.experiments import EXPERIMENT_KINDS, Demonstration
+from digital_child.planning.achievement import GoalCriterion
 from digital_child.planning.action_plans import PlanKind
 from digital_child.psychology.developmental_age import psychological_age_equivalent
 
@@ -81,7 +82,14 @@ HELP_TEXT = """Команды:
   /experiment [balance|transfer] закрытый эксперимент; без аргумента — история
   /experiment noise|conditional|reversal  среды с шумом, контекстом и сменой правил
   /plan                         активный многошаговый план и история
-  /plan start route|switchback [N]  создать план с пределом N действий (по умолчанию 12)
+  /plan start route|switchback|uncertain [N]  создать план с пределом N действий
+  /world-model                  распределения исходов и ошибки прогнозов
+  /skills                       освоенные последовательности действий
+  /skills learn                 изучить до 50 прежних завершённых планов
+  /criteria GOAL_ID             критерии цели и последняя оценка
+  /criteria set GOAL_ID JSON     задать список проверяемых критериев
+  /criteria check GOAL_ID        проверить критерии и обновить прогресс
+  /criteria confirm GOAL_ID CRITERION_ID ТЕКСТ  подтвердить ручную проверку
   /plan step [ID]                выполнить следующее действие
   /plan run [ID]                 выполнить оставшиеся шаги в пределах бюджетов
   /plan cancel [ID]              остановить план
@@ -143,6 +151,53 @@ class ChatCommandRouter:
         self.person_id = "local-user"
 
     def handle(self, text: str) -> str:
+        if text == "/world-model":
+            with self.agent._interaction_lock:
+                return json.dumps(
+                    self.agent.plans.world_model.diagnostics(), ensure_ascii=False, indent=2
+                )
+        if text in {"/skills", "/skills learn"}:
+            with self.agent._interaction_lock:
+                if text == "/skills learn":
+                    for saved_plan in self.agent.plans.history(50):
+                        self.agent.plans.procedures.acquire(saved_plan)
+                return json.dumps([
+                    s.model_dump(mode="json") for s in self.agent.plans.procedures.history()
+                ], ensure_ascii=False, indent=2)
+        if text.startswith("/criteria "):
+            parts = text.split(maxsplit=3)
+            service = self.agent.achievement_service
+            try:
+                if len(parts) == 2:
+                    contract = service.contract(parts[1], self.person_id)
+                    evaluation = self.agent.achievements.last_evaluation(
+                        parts[1], contract=contract
+                    ) if contract else None
+                    return json.dumps({
+                        "contract": None if contract is None else contract.model_dump(mode="json"),
+                        "evaluation": (
+                            None if evaluation is None else evaluation.model_dump(mode="json")
+                        ),
+                    }, ensure_ascii=False, indent=2)
+                if len(parts) == 4 and parts[1] == "set":
+                    payload = json.loads(parts[3])
+                    if not isinstance(payload, list):
+                        raise ValueError("Нужен JSON-список критериев")
+                    return service.configure(
+                        parts[2], [GoalCriterion.model_validate(c) for c in payload], self.person_id
+                    ).model_dump_json(indent=2)
+                if len(parts) == 3 and parts[1] == "check":
+                    return service.evaluate(parts[2], self.person_id).model_dump_json(indent=2)
+                if len(parts) == 4 and parts[1] == "confirm":
+                    detail = parts[3].split(maxsplit=1)
+                    if len(detail) != 2:
+                        raise ValueError("Укажите ID критерия и пояснение")
+                    return service.confirm(
+                        parts[2], detail[0], detail[1], person_id=self.person_id
+                    ).model_dump_json(indent=2)
+                return "Используйте /criteria GOAL_ID, set, check или confirm; /help — справка."
+            except ValueError as exc:
+                return str(exc)
         if text == "/project":
             return json.dumps([
                 {"id": p.id, "title": p.title, "status": p.status,
@@ -226,9 +281,12 @@ class ChatCommandRouter:
                 if (
                     len(parts) in {3, 4}
                     and parts[1] == "start"
-                    and parts[2] in {"route", "switchback"}
+                    and parts[2] in {"route", "switchback", "uncertain"}
                 ):
-                    kind: PlanKind = "route" if parts[2] == "route" else "switchback"
+                    kind: PlanKind = (
+                        "route" if parts[2] == "route" else
+                        "switchback" if parts[2] == "switchback" else "uncertain"
+                    )
                     return self.agent.start_plan(
                         kind, int(parts[3]) if len(parts) == 4 else 12
                     ).model_dump_json(indent=2)
@@ -241,7 +299,10 @@ class ChatCommandRouter:
                     return self.agent.cancel_plan(plan_id).model_dump_json(indent=2)
                 if len(parts) == 3 and parts[1] == "show":
                     return self.agent.plans.get(parts[2]).model_dump_json(indent=2)
-                return "Используйте /plan start route|switchback [N], step, run, cancel или show ID"
+                return (
+                    "Используйте /plan start route|switchback|uncertain [N], "
+                    "step, run, cancel, show ID"
+                )
             except ValueError as exc:
                 return str(exc)
         if text == "/inference":
@@ -316,6 +377,11 @@ class ChatCommandRouter:
         if text.startswith("/timeline "):
             try:
                 timeline_event, episodes = self.agent.timeline.detail(text.split(maxsplit=1)[1])
+                if (
+                    timeline_event.kind == "goal_evaluation"
+                    and timeline_event.person_id not in {None, self.person_id}
+                ):
+                    raise ValueError("Событие не найдено")
                 related_project_id = timeline_event.related_records.get("personal_project")
                 if related_project_id is not None:
                     project = self.agent.projects.get(related_project_id)

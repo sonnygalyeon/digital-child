@@ -236,14 +236,19 @@ class ActionService:
                             f"состояние {step.before}, "
                             f"цель {step.target_before}, действие {step.action}; "
                             f"прогноз {step.predicted_after}, наблюдение {step.actual_after}; "
-                            f"перепланирование {step.replan_reason or 'не требуется'}.",
+                            f"перепланирование {step.replan_reason or 'не требуется'}."
+                            + (
+                                f" Шумное показание датчика: {step.observation_hint}; "
+                                "это гипотеза о направлении управления."
+                                if step.action == "observe" else ""
+                            ),
                             source_kind=SourceKind.ENVIRONMENT,
-                            raw_units=3,
+                            raw_units=1 if step.action == "observe" else 3,
                             attention=0.9,
                             comprehension=0.9,
-                            reliability=1.0,
+                            reliability=0.5 if step.action == "observe" else 1.0,
                             integration=0.8,
-                            practical_confirmation=1.0,
+                            practical_confirmation=0.0 if step.action == "observe" else 1.0,
                             tags=["closed_plan", plan.kind, step.id],
                             domains={
                                 DevelopmentDomain.CAUSAL_REASONING: 0.4,
@@ -252,7 +257,9 @@ class ActionService:
                             },
                         ),
                         action="closed_plan_step",
-                        outcome="progress" if step.attribution.effect > 0 else "setback",
+                        outcome="progress" if step.attribution.effect > 0 else (
+                            "observation" if step.action == "observe" else "setback"
+                        ),
                         reward=step.attribution.reward,
                     )
                     step.episode_id = result.episode_id
@@ -260,25 +267,24 @@ class ActionService:
                     # Pydantic may copy nested models; persist the final episode link explicitly.
                     updated.steps[-1] = step
                     agent.plans.save(updated, step)
-                    agent.psychology.integrate_plan_step(step, agent.profile)
+                    if step.action != "observe":
+                        agent.psychology.integrate_plan_step(step, agent.profile)
                     agent.repository.save_feature(
                         "action_attribution",
                         step.id,
                         agent.identity.id,
                         step.attribution.diagnostic(),
                     )
-                    agent.competence.record(
-                        "plan_control:" + plan.kind,
-                        step.id,
-                        float(step.attribution.effect > 0),
-                        step.expected_success,
-                    )
-                    agent.competence.record(
-                        "plan_prediction:" + plan.kind,
-                        step.id,
-                        float(step.prediction_error == 0),
-                        agent.competence.get("plan_prediction:" + plan.kind).confidence,
-                    )
+                    if step.action != "observe":
+                        agent.competence.record(
+                            "plan_control:" + plan.kind, step.id,
+                            float(step.attribution.effect > 0), step.expected_success,
+                        )
+                        agent.competence.record(
+                            "plan_prediction:" + plan.kind, step.id,
+                            float(step.prediction_error == 0),
+                            agent.competence.get("plan_prediction:" + plan.kind).confidence,
+                        )
                     if updated.status in {"completed", "exhausted"}:
                         agent.competence.record(
                             "planning:" + plan.kind,
@@ -286,7 +292,8 @@ class ActionService:
                             float(updated.status == "completed"),
                             plan.expected_completion,
                         )
-                    agent._apply_action_emotion(step.attribution)
+                    if step.action != "observe":
+                        agent._apply_action_emotion(step.attribution)
                     agent._persist_snapshot()
                     agent.timeline.record(
                         "plan_step",
@@ -302,6 +309,8 @@ class ActionService:
                         },
                         now=agent.clock.now(),
                     )
+                    if updated.status in {"completed", "exhausted"}:
+                        agent.achievement_service.evaluate_record("plan_completed", plan.id)
                     agent.repository.save_budget(budget)
 
             try:
@@ -387,7 +396,7 @@ class ActionService:
         history = agent.plans.history(100)
         if history and (now - history[0].updated_at).total_seconds() < 3600:
             return
-        kinds: tuple[PlanKind, ...] = ("route", "switchback")
+        kinds: tuple[PlanKind, ...] = ("route", "switchback", "uncertain")
         for kind in kinds:
             trials = [item for item in history if item.kind == kind]
             if len(trials) < 6 and sum(item.status == "completed" for item in trials) < 2:
@@ -499,6 +508,8 @@ class ActionService:
                         episode_ids=[] if changed.result is None else changed.result.episode_ids,
                         now=agent.clock.now(),
                     )
+                    if project.status == "completed":
+                        agent.achievement_service.evaluate_record("project_verified", project.id)
             return project
 
     def maybe_projects(self) -> None:

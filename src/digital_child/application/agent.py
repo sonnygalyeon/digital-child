@@ -6,6 +6,7 @@ import time
 from collections.abc import Callable
 from contextlib import nullcontext
 
+from digital_child.application.achievements import AchievementService
 from digital_child.application.actions import ActionService
 from digital_child.application.initiative_runtime import InitiativeRuntime
 from digital_child.application.verification_runtime import VerificationRuntime
@@ -78,6 +79,7 @@ from digital_child.memory.development_timeline import DevelopmentTimeline
 from digital_child.memory.epistemics import EpistemicEngine, VerificationPolicy
 from digital_child.memory.interlocutor import InterlocutorMemory, InterlocutorModel
 from digital_child.memory.novelty import NoveltyEngine
+from digital_child.planning.achievement import AchievementBook
 from digital_child.planning.action_plans import (
     ActionAttribution,
     ActionPlan,
@@ -197,6 +199,10 @@ class DigitalChildAgent:
             ),
             self.cognitive_loop.budgets,
         )
+        self.achievements = AchievementBook(
+            self.repository, self.identity.id, self.projects, self.plans
+        )
+        self.achievement_service = AchievementService(self)
         # Backfill only attributable observations; legacy conversations lack a
         # reliable per-person link and stay in the existing dialogue memory.
         self.associative_memory.backfill(100)

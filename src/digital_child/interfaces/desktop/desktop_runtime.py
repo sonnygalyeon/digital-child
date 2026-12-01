@@ -42,6 +42,7 @@ def desktop_snapshot(agent: DigitalChildAgent, person_id: str = "local-user") ->
         "loop": agent.cognitive_loop.status.model_dump(mode="json"),
         "needs": [need.model_dump(mode="json") for need in agent.cognitive_loop.needs()],
         "goal": None if active_goal is None else active_goal.title,
+        "goal_progress": None if active_goal is None else active_goal.progress,
         "projects": [
             {"id": p.id, "title": p.title, "status": p.status,
              "progress": p.progress, "reason": p.stop_reason}
@@ -57,6 +58,12 @@ def desktop_snapshot(agent: DigitalChildAgent, person_id: str = "local-user") ->
             "steps": len(action_plan.steps),
             "max_steps": action_plan.max_steps,
             "autonomous": action_plan.autonomous,
+            "last_action": action_plan.steps[-1].action if action_plan.steps else None,
+            "uncertainty": (
+                action_plan.steps[-1].forecast.uncertainty
+                if action_plan.steps and action_plan.steps[-1].forecast else None
+            ),
+            "procedure_id": action_plan.procedure_id,
         },
         "time": agent.clock.diagnostics(),
         "pending_verifications": agent.repository.pending_verification_count(),

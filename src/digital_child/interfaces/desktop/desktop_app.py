@@ -736,6 +736,12 @@ class DesktopWindow(QMainWindow):
             else "Активного плана действий нет. /plan — управление планами."
         )
         projects = snapshot.get("projects", [])
+        if action_plan and action_plan.get("uncertainty") is not None:
+            self.plan_label.setText(
+                self.plan_label.text()
+                + f"\nПоследний шаг: {action_plan.get('last_action')}; "
+                + f"неопределённость прогноза позиции {action_plan['uncertainty']:.0%}"
+            )
         if projects:
             self.plan_label.setText(self.plan_label.text() + "\n" + "\n".join(
                 f"{p['title']}: {p['progress']:.0%} · {p['status']}"
@@ -826,6 +832,10 @@ class DesktopWindow(QMainWindow):
             "Запустить" if not self.loop_running else "Продолжить" if self.loop_paused else "Пауза"
         )
         self.goal_label.setText(f"Цель: {snapshot.get('goal') or 'пока не выбрана'}")
+        if snapshot.get("goal_progress") is not None:
+            self.goal_label.setText(
+                self.goal_label.text() + f" · прогресс {snapshot['goal_progress']:.0%}"
+            )
         self.goal_label.setToolTip(self.goal_label.text())
         self._set_process(self.orb.state.process if self.busy else "idle")
         self._update_controls()

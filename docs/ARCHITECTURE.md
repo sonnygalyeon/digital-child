@@ -38,11 +38,11 @@ flowchart TD
 | `cognition` | Цели, потребности и решения | `cognitive_loop`, `goal_arbiter`, `autonomy`, `initiative` |
 | `psychology` | Оценка ситуации и состояние личности | `engine`, `emotions`, `behavior`, `development` |
 | `memory` | Поиск и осмысление опыта | `associative_memory`, `beliefs`, `epistemics`, `autobiography` |
-| `learning` | Изменение оценок по наблюдениям | `experiments`, `competence`, `regulation` |
-| `planning` | Сохраняемые планы и их действия | `action_plans`, `projects`, `tools` |
+| `learning` | Обучение по наблюдениям | `experiments`, `competence`, `regulation`, `world_model`, `procedures` |
+| `planning` | Планы и критерии их результатов | `action_plans`, `projects`, `tools`, `achievement` |
 | `inference` | Работа с языковой моделью | `backend`, `policy`, `types`, `prompting`, `reply_guard` |
 | `infrastructure` | Хранение и внешние сервисы | `repository`, `config`, `search`, `timekeeping`, `app_paths`, `budgets` |
-| `interfaces` | Адаптеры ввода и отображения | `cli`, `http/api`, `desktop/*`, `terminal/*` |
+| `interfaces` | Адаптеры ввода и отображения | `cli`, `http/api`, `http/access`, `remote`, `desktop/*`, `terminal/*` |
 
 ## Проверяемые правила зависимостей
 
@@ -62,6 +62,19 @@ flowchart TD
 Явные импортируемые фасады в корне оставлены для основных публичных путей и
 установленных entry points; они не содержат самостоятельной бизнес-логики.
 
+`interfaces.remote` — отдельный клиент стандартной библиотеки Python 3.10+:
+он не импортирует остальные модули приложения и может копироваться одним файлом
+на Raspberry Pi/Linux. Единственный источник личности и истории — HTTP-сервер.
+Клиент не создаёт SQLite, когнитивный цикл или backend LLM; фонового опроса нет.
+
+`interfaces.http.access` проверяет API-токен и запрещает CLI запуск на нелокальном
+интерфейсе без него. Middleware защищает все HTTP-маршруты, кроме `/health`.
+Отдельный operator token сохраняет назначение для привилегированных операций.
+Это доступ доверенных устройств одного владельца, без изоляции независимых
+пользователей по `person_id`. Сервер запускается с одним worker; несколько
+процессов одной личности не поддерживаются. Настройка описана в
+[удалённом режиме](guides/REMOTE_SERVER_RPI.md).
+
 ## Прикладные сценарии
 
 `application.service.create_agent` создаёт репозиторий, backend модели и поисковый
@@ -75,6 +88,11 @@ CLI и процесс Qt-ядра, поэтому команды не прина
 планов и личных проектов. Он получает владельца-агента с текущим состоянием и
 блокировкой; прежние методы агента явно делегируют вызовы этому сервису.
 Так сохраняются публичный API и существующие границы транзакций.
+
+`application.achievements.AchievementService` сериализует настройку критериев и
+оценку целей, связывает результаты шагов с контрактами и журналом. Вероятностная
+модель и память процедур используются планировщиком без импорта прикладного слоя.
+Подробнее: [цели и навыки](features/GOALS_AND_SKILLS.md).
 
 `application.initiative_runtime` планирует работу в простое и самостоятельные
 реплики. `verification_runtime` восстанавливает постоянную очередь проверок.
